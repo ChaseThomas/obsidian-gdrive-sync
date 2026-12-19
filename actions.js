@@ -176,29 +176,17 @@ const renameFile = async (accessToken, fileId, newName) => {
 	}
 };
 
-const deleteFile = async (accessToken, fileId) => {
-	try {
-		const response = await requestUrl({
-			url: `https://www.googleapis.com/drive/v3/files/${fileId}`,
-			method: "DELETE",
-			headers: {
-				Authorization: `Bearer ${accessToken}`,
-				Accept: "application/json",
-			},
-			contentType: "application/json",
-		})
-		if (response.status == 404) {
-			return false;
-		} else {
-			return true;
-		}
-	} catch (err) {
-		if (err.status == 404) {
-			return false
-		}
-		console.log(err);
-		throw newError("deleteFile", err);
-	}
+const trashFile = async (accessToken, id, hash, version) => {
+	const result = await requestUrl({
+		url: "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(id) + "?fields=id,trashed",
+		method: "PATCH",
+		headers: { Authorization: "Bearer " + accessToken },
+		contentType: "application/json",
+		body: JSON.stringify({ trashed: true, appProperties: {
+			obsidianDeletedHash: hash, obsidianDeletedVersion: version,
+		} }),
+	});
+	if (result.json?.id !== id || result.json.trashed !== true) throw Error("Drive did not confirm trash");
 };
 
 const uploadFolder = async (accessToken, foldername, rootId = null) => {
@@ -229,7 +217,7 @@ const uploadFolder = async (accessToken, foldername, rootId = null) => {
 const getFilesList = async (accessToken, vault) => {
 	if (!vault || vault === "NOT FOUND") throw new Error("No Drive vault selected");
 	return listDriveFiles(accessToken, "trashed = false and '" + vault + "' in parents",
-		"name,modifiedTime,mimeType,id");
+		"name,modifiedTime,mimeType,id,sha256Checksum,version");
 };
 
 const getFoldersList = async (accessToken, vault = null) => {
@@ -269,7 +257,7 @@ const getFileInfo = async (accessToken, id) => {
 	try {
 		const response = await requestUrl({
 			url:
-				`https://www.googleapis.com/drive/v3/files/${id}?fields=modifiedTime%2Cname%2Cid%2CmimeType%2Ctrashed%2Cparents`
+				`https://www.googleapis.com/drive/v3/files/${id}?fields=modifiedTime%2Cname%2Cid%2CmimeType%2Ctrashed%2Cparents%2CexplicitlyTrashed%2CappProperties%2Csha256Checksum%2Cversion`
 			,
 			method: "GET",
 			headers: {
@@ -295,7 +283,7 @@ export {
 	uploadFolder,
 	getFile,
 	renameFile,
-	deleteFile,
+	trashFile,
 	modifyFile,
 	getFileInfo
 };

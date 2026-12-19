@@ -49,8 +49,8 @@ function appendDistinct(remote: string, local: string) {
 	return cloud + "\n\n## From another device\n\n" + extra;
 }
 
-async function fingerprint(text: string) {
-	const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+export async function fingerprint(text: string | ArrayBuffer) {
+	const bytes = await crypto.subtle.digest("SHA-256", typeof text === "string" ? new TextEncoder().encode(text) : text);
 	return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
@@ -95,6 +95,11 @@ export class NoteSync {
 		});
 	}
 
+	// Uploaded notes include a generated lastSync header that can differ from disk.
+	matchesUpload(path: string, id: string, local: string, remote: string) {
+		return localStorage.getItem(this.key + ":upload:" + path) === JSON.stringify([id, local, remote]);
+	}
+
 	protectedPath(path: string) {
 		return this.edits.has(path) || this.uploading.has(path);
 	}
@@ -134,6 +139,7 @@ export class NoteSync {
 
 	forget(path: string) {
 		this.revisions.set(path, (this.revisions.get(path) || 0) + 1);
+		localStorage.removeItem(this.key + ":upload:" + path);
 		this.waitingForText.delete(path);
 		this.retryAfter.delete(path);
 		this.handledDuplicates.delete(path);
@@ -349,6 +355,8 @@ export class NoteSync {
 				if (result?.json?.id !== remote.id || !result.json.modifiedTime) throw Error("Drive did not confirm the upload");
 				confirmed = { id: remote.id, name: path, modifiedTime: result.json.modifiedTime };
 			}
+			const hashes = await Promise.all([fingerprint(text), fingerprint(outgoing)]);
+			localStorage.setItem(this.key + ":upload:" + path, JSON.stringify([confirmed.id, ...hashes]));
 			await this.remember(file, path, edit, confirmed, revision, text);
 			if (duplicates.length) {
 				duplicates[0] = confirmed;

@@ -8,6 +8,7 @@ const os = require("node:os");
 class TFile {
 	constructor(name) {
 		this.path = name;
+		this.stat = { ctime: 1, mtime: 1 };
 		this.extension = "md";
 	}
 }
@@ -82,7 +83,7 @@ async function setup(options = {}) {
 			exists: async () => Boolean(options.daily),
 			read: async () => JSON.stringify(options.daily),
 		},
-		on, read, cachedRead: read, getName: () => path.basename(root),
+		on, read, readBinary: async f => new TextEncoder().encode(read(f)).buffer, cachedRead: read, getName: () => path.basename(root),
 		getAbstractFileByPath: name => name === file.path ? file : null,
 		getFiles: () => [file],
 		process: async (f, fn) => {
@@ -311,10 +312,10 @@ for (const mode of ["failed page", "incomplete search", "repeated token", "empty
 	});
 }
 
-test("a confirmed remote attachment removal does not send a delete back to Drive", async () => {
+test("a missing attachment with only legacy tracking stays local", async () => {
 	const f = await setup();
 	f.file.extension = "png";
-	f.plugin.isAttachmentSynced = async () => true;
+	f.vault.adapter.list = async () => ({ files: [f.file.path] });
 	f.plugin.adapter = { remove: async () => {} };
 	f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
 	f.plugin.settings.blacklistPaths = ["Other.md"];
@@ -326,7 +327,7 @@ test("a confirmed remote attachment removal does not send a delete back to Drive
 	};
 	f.onRequest = () => ({ json: { files: [{ id: "other", name: "Other.md" }] } });
 	await f.plugin.refreshAll();
-	assert.equal(trashed, true);
+	assert.equal(trashed, false);
 	assert.deepEqual(f.requests.map(request => request.method), ["GET"]);
 });
 
@@ -559,4 +560,235 @@ test("a lost update acknowledgment followed by more typing preserves normal sent
 	assert.match([...drive.files.values()][0].text, /First sentence\. Second sentence\. Third sentence\.$/);
 	assert.doesNotMatch(mac.read(), /From another device/);
 	assert.equal(mac.plugin.notes.protectedPath(dailyPath), false);
+});
+
+const checksum = text => require("node:crypto").createHash("sha256").update(text).digest("hex");
+
+function trashDrive() {
+	const info = { ...cloud, version: "7", sha256Checksum: checksum(original), mimeType: "text/markdown",
+		parents: ["fake"], trashed: false };
+	const writes = [];
+	async function request({ method, url, body }) {
+		const target = new URL(url);
+		if (target.pathname.endsWith("/files")) {
+			assert.match(target.searchParams.get("fields"), /sha256Checksum/);
+			return { json: { files: info.trashed ? [] : [{ ...info }] } };
+		}
+		assert.equal(target.pathname, "/drive/v3/files/test-id");
+		if (method === "PATCH") {
+			const patch = JSON.parse(body);
+			assert.deepEqual(patch, { trashed: true, appProperties: {
+				obsidianDeletedHash: info.sha256Checksum, obsidianDeletedVersion: info.version,
+			} });
+			writes.push(patch);
+			Object.assign(info, patch, { explicitlyTrashed: true, version: "8" });
+		}
+		return { json: { ...info } };
+	}
+	return { info, writes, request };
+}
+
+async function device(drive) {
+	const f = await setup({ path: drive.info.name, daily: { folder: "Daily Notes", format: "MMMM Do, YYYY" } });
+	f.workspace.getActiveFile = () => null;
+	f.onRequest = drive.request;
+	f.trashed = [];
+	f.vault.trash = async (file, system) => {
+		assert.equal(system, false);
+		f.trashed.push(file.path);
+		await f.remove();
+	};
+	f.remove = async () => {
+		f.vault.getFiles = () => [];
+		f.vault.getAbstractFileByPath = () => null;
+		await f.events.delete(f.file);
+	};
+	f.refresh = async () => {
+		f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
+		f.plugin.checkForConnectivity = async () => {};
+		await f.plugin.refreshAll();
+	};
+	return f;
+}
+
+test("migration never infers deletion from a missing file or an old lastSync header", async () => {
+	const drive = trashDrive();
+	const mac = await device(drive);
+	const phone = await device(drive);
+	await mac.remove();
+	await mac.refresh();
+	assert.equal(drive.writes.length, 0);
+	drive.info.trashed = true;
+	drive.info.explicitlyTrashed = true;
+	drive.info.appProperties = { obsidianDeletedHash: checksum(original), obsidianDeletedVersion: "7" };
+	await phone.refresh();
+	assert.deepEqual(phone.trashed, []);
+	assert.equal(phone.requests.length, 1);
+});
+
+test("verified offline deletion survives restart, uses Drive Trash, and reaches a closed peer once", async () => {
+	const drive = trashDrive();
+	const mac = await device(drive);
+	const phone = await device(drive);
+	await mac.refresh();
+	await phone.refresh();
+	assert.equal(drive.writes.length, 0);
+	mac.plugin.connectedToInternet = false;
+	await mac.remove();
+	mac.plugin = await mac.restart();
+	await mac.refresh();
+	assert.equal(drive.writes.length, 1);
+	phone.plugin = await phone.restart();
+	await phone.refresh();
+	await phone.refresh();
+	assert.deepEqual(phone.trashed, [cloud.name]);
+	assert.equal(drive.writes.length, 1);
+	assert.equal(phone.requests.some(r => r.method === "PATCH"), false);
+});
+
+for (const mode of ["queued edit", "editor", "disk edit", "typing during verification", "new creation",
+	"wrong folder", "unmarked trash", "older version", "changed bytes", "lost access", "restored"]) {
+	test("a remote deletion preserves local content on " + mode, async () => {
+		const drive = trashDrive();
+		const mac = await device(drive);
+		const phone = await device(drive);
+		await mac.refresh();
+		await phone.refresh();
+		await mac.remove();
+		await mac.refresh();
+		assert.equal(drive.writes.length, 1);
+		const text = original + " second sentence";
+		switch (mode) {
+			case "queued edit":
+				phone.plugin.connectedToInternet = false;
+				await typeIn(phone, text);
+				phone.plugin = await phone.restart();
+				break;
+			case "editor": phone.workspace.activeEditor = { file: phone.file, editor: { getValue: () => text } }; break;
+			case "disk edit": phone.write(text); break;
+			case "new creation": await phone.events.create(phone.file); break;
+			case "wrong folder": drive.info.parents = ["other"]; break;
+			case "unmarked trash": delete drive.info.appProperties; break;
+			case "older version": drive.info.appProperties.obsidianDeletedVersion = "3"; break;
+			case "changed bytes": drive.info.sha256Checksum = checksum("new"); break;
+			case "restored": drive.info.trashed = false; break;
+			default:
+				phone.onRequest = async request => {
+					if (request.url.includes("/files/test-id")) {
+						if (mode === "lost access") throw Error("404");
+						await typeIn(phone, text);
+					}
+					return drive.request(request);
+				};
+		}
+		await phone.refresh();
+		assert.deepEqual(phone.trashed, []);
+		if (["queued edit", "disk edit", "typing during verification"].includes(mode)) assert.equal(phone.read(), text);
+		assert.equal(drive.writes.length, 1);
+	});
+}
+
+for (const mode of ["newer remote", "recreated", "different local content", "folder", "duplicate", "lost response"]) {
+	test("Drive trash safety on " + mode, async () => {
+		const drive = trashDrive();
+		const mac = await device(drive);
+		if (mode === "different local content") mac.write("local");
+		await mac.refresh();
+		await mac.remove();
+		if (mode === "newer remote") drive.info.version = "9";
+		if (mode === "folder") drive.info.mimeType = "application/vnd.google-apps.folder";
+		if (mode === "recreated") {
+			mac.vault.getAbstractFileByPath = () => mac.file;
+			await mac.events.create(mac.file);
+		}
+		mac.onRequest = async request => {
+			const response = await drive.request(request);
+			if (mode === "duplicate" && response.json.files) response.json.files.push({ ...drive.info, id: "second" });
+			if (mode === "lost response" && request.method === "PATCH") throw Error("reply lost");
+			return response;
+		};
+		await mac.refresh();
+		await mac.refresh();
+		assert.equal(drive.writes.length, mode === "lost response" ? 1 : 0);
+	});
+}
+
+test("a legacy offline DELETE is retired without touching Drive", async () => {
+	const drive = trashDrive();
+	const f = await device(drive);
+	const pending = new TFile("pendingSync-gdrive-plugin");
+	pending.extension = "";
+	f.write(JSON.stringify({
+		pendingSyncItems: [{ action: "DELETE", fileID: cloud.id, timeStamp: "2030-01-01" }],
+		finalNamesForFileID: {}
+	}), pending);
+	const lookup = f.vault.getAbstractFileByPath;
+	f.vault.getAbstractFileByPath = path => path === pending.path ? pending : lookup(path);
+	f.vault.modify = async (file, text) => f.write(text, file);
+	f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
+	await f.plugin.completeAllPendingSyncs();
+	assert.deepEqual(JSON.parse(f.vault.read(pending)).pendingSyncItems, []);
+	assert.ok(f.requests.every(request => request.method === "GET"));
+	assert.deepEqual(f.trashed, []);
+});
+
+test("a burst of local file removals cannot enqueue a batch of Drive trash writes", async () => {
+	const f = await device(trashDrive());
+	const files = Array.from({ length: 6 }, (_, i) => new TFile("note-" + i + ".md"));
+	const entries = files.map((file, i) => ({
+		...trashDrive().info, id: "id-" + i, name: file.path
+	}));
+	for (const file of files) f.write(original, file);
+	f.vault.getFiles = () => files;
+	f.vault.getAbstractFileByPath = name => files.find(file => file.path === name);
+	f.onRequest = () => ({ json: { files: entries } });
+	await f.refresh();
+	for (const file of files) await f.events.delete(file);
+	f.vault.getFiles = () => [];
+	f.vault.getAbstractFileByPath = () => null;
+	await f.refresh();
+	assert.ok(f.notices.some(message => message.includes("batch of 6")));
+	assert.ok(f.requests.every(request => request.method === "GET"));
+});
+
+test("a peer with a newly created offline daily note keeps every sentence across reconnect", async () => {
+	const drive = trashDrive();
+	drive.info.name = dailyPath;
+	const mac = await device(drive);
+	const phone = await device(drive);
+	await mac.refresh();
+	await phone.refresh();
+	phone.plugin.connectedToInternet = false;
+	await mac.remove();
+	await mac.refresh();
+	await phone.events.create(phone.file);
+	await typeIn(phone, "First sentence. Second sentence.");
+	phone.plugin = await phone.restart();
+	await phone.refresh();
+	assert.equal(phone.read(), "First sentence. Second sentence.");
+	assert.ok(phone.plugin.notes.protectedPath(phone.file.path));
+	assert.deepEqual(phone.trashed, []);
+	assert.equal(drive.writes.length, 1);
+});
+
+test("an uploaded note can be deleted even when its generated sync header differs on disk", async () => {
+	const drive = trashDrive();
+	const mac = await device(drive);
+	await mac.refresh();
+	await typeIn(mac, original + " More text.");
+	mac.onRequest = async request => {
+		if (request.method === "PATCH" && request.url.includes("/upload/")) {
+			const uploaded = new TextDecoder().decode(request.body);
+			assert.notEqual(uploaded, mac.read());
+			drive.info.sha256Checksum = checksum(uploaded);
+			drive.info.modifiedTime = "2026-12-01T00:00:00Z";
+			return { json: { ...drive.info } };
+		}
+		return drive.request(request);
+	};
+	await syncQueue(mac);
+	await mac.refresh();
+	await mac.remove();
+	await mac.refresh();
+	assert.equal(drive.writes.length, 1);
 });

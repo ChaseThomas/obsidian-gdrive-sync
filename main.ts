@@ -1,3 +1,4 @@
+import { Deletions } from "./deletions";
 import { NoteSync } from "./notes";
 import {
 	App,
@@ -16,7 +17,6 @@ import {
 import axios from "axios";
 import ShortUniqueId from "short-unique-id";
 import {
-	deleteFile,
 	getFile,
 	getFileInfo,
 	getFilesList,
@@ -190,8 +190,16 @@ export default class driveSyncPlugin extends Plugin {
 	latestContentThatWasSynced: ArrayBuffer | null = null;
 	currentlyUploading: string | null = null; // to mitigate the issue of deleting recently created file while its being uploaded and gets overlaped with the auto-trash function call
 	renamingList: string[] = [];
-	deletingList: string[] = [];
-	private readonly locallyTrashedRemoteFiles = new WeakSet<TFile>();
+	private deletionState?: Deletions;
+
+	private get deletions() {
+		const folder = this.settings.vaultId;
+		if (!this.deletionState || this.deletionState.folder !== folder) {
+			this.deletionState = new Deletions(this.app, this.notes, folder);
+		}
+		return this.deletionState;
+	}
+
 	statusBarItem = this.addStatusBarItem().createEl("span", "sync_icon_still");
 	pendingSync: boolean = false;
 	connectedToInternet: boolean = false;
@@ -327,17 +335,7 @@ export default class driveSyncPlugin extends Plugin {
 				}
 				switch (item.action) {
 					case "DELETE":
-						if (lastCloudUpdateTime < pendingSyncTime) {
-							await deleteFile(
-								this.settings.accessToken,
-								uuidToFileIdMap.get(item.fileID)
-									? uuidToFileIdMap.get(item.fileID)
-									: item.fileID
-							);
-						}
-						await this.writeToVerboseLogFile(
-							"LOG: Deleted file. [PS]"
-						);
+						new Notice("Skipped an old offline deletion without a verified Drive version.");
 						break;
 					case "UPLOAD":
 						var fileName = finalNamesForFileIDMap.get(item.fileID!);
@@ -647,45 +645,13 @@ export default class driveSyncPlugin extends Plugin {
 				(file) =>
 					!this.localFiles.includes(file) && // is not currently in vault
 					!this.renamingList.includes(file) && // is not currently being renamed
-					!this.deletingList.includes(file) && // is not currently being deleted
+					!this.deletions.waiting(file) && // is not currently being deleted
 					!this.isInBlacklist(file) // is not in blacklist
 			);
 
-			await this.writeToVerboseLogFile(
-				"LOG: Deleting files in refreshAll"
-			);
-			/* Reconcile tracked attachments. Absence alone cannot authorize trashing a Markdown note. */
-			for (const file of this.cloudFiles.length ? this.app.vault.getFiles() : []) {
-				if (
-					!this.cloudFiles.includes(file.path) &&
-					!this.renamingList.includes(file.path) &&
-					!this.deletingList.includes(file.path) &&
-					file.path != this.currentlyUploading
-				) {
-					if (file.extension != "md") {
-						if (await this.isAttachmentSynced(file.path)) {
-							this.locallyTrashedRemoteFiles.add(file);
-							await this.app.vault.trash(file, false);
-							let convertedSafeFilename = file.path.replace(
-								/\//g,
-								"."
-							);
-							try {
-								await this.adapter.remove(
-									`${ATTACHMENT_TRACKING_FOLDER_NAME}/${convertedSafeFilename}`
-								);
-							} catch (err) {
-								await this.writeToErrorLogFile(err);
-								await this.writeToVerboseLogFile(
-									"LOG: Could not delete " +
-										`${ATTACHMENT_TRACKING_FOLDER_NAME}/${convertedSafeFilename}`
-								);
-							}
-							continue;
-						}
-					}
-				}
-			}
+			await this.deletions.reconcile(this.settings.accessToken, this.settings.filesList,
+				this.app.vault.getFiles(), path => ignoreFiles.includes(path) || this.isInBlacklist(path) ||
+					this.renamingList.includes(path) || this.syncQueue.includes(path) || this.currentlyUploading === path);
 
 			await this.writeToVerboseLogFile(
 				"LOG: Downloading missing files in refreshAll"
@@ -1224,18 +1190,6 @@ export default class driveSyncPlugin extends Plugin {
 		return false;
 	};
 
-	isAttachmentSynced = async (filename: string) => {
-		const attachmentsAlreadySynced = (
-			await this.adapter.list(ATTACHMENT_TRACKING_FOLDER_NAME)
-		).files;
-		const convertedSafeFilename = filename.replace(/\//g, ".");
-
-		for (const attachment of attachmentsAlreadySynced) {
-			if (attachment.includes(convertedSafeFilename)) return true;
-		}
-		return false;
-	};
-
 	initFunction = async () => {
 		this.adapter = this.app.vault.adapter as FileSystemAdapter;
 		this.layoutReady = true;
@@ -1479,6 +1433,7 @@ export default class driveSyncPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(this.initFunction);
 		this.registerEvent(
 			this.app.vault.on("rename", async (newFile, oldpath) => {
+				if (newFile instanceof TFile && this.settings?.vaultId) this.deletions.invalidate(newFile, oldpath);
 				this.notes.rename(oldpath, newFile.path);
 				if (ignoreFiles.includes(newFile.path)) {
 					return;
@@ -1665,6 +1620,7 @@ export default class driveSyncPlugin extends Plugin {
 			this.app.vault.on("create", async (e) => {
 				if (!this.app.workspace.layoutReady || ignoreFiles.includes(e.path) ||
 					this.downloadingNewPaths.has(e.path)) return;
+				if (e instanceof TFile && this.layoutReady && this.settings?.vaultId) this.deletions.invalidate(e);
 				if (e instanceof TFile && e.extension === "md") {
 					if (!this.settings || !this.isInBlacklist(e)) this.notes.created(e);
 					return;
@@ -1731,93 +1687,11 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on("delete", async (e) => {
-				if (ignoreFiles.includes(e.path) ||
-					(e instanceof TFile && this.locallyTrashedRemoteFiles.delete(e))) {
-					return;
-				}
-				// if (this.isInBlacklist(e)) {
-				// 	return;
-				// }
-				if (e instanceof TFile && e.extension === "md") this.notes.forget(e.path);
-				if (this.completingPendingSync) {
-					await this.writeToVerboseLogFile(
-						"LOG: not deleting as pending sync is ongoing"
-					);
-					return;
-				}
-
-				if (e instanceof TFile && e.extension != "md") {
-					let convertedSafeFilename = e.path.replace(/\//g, ".");
-					try {
-						await this.adapter.remove(
-							`${ATTACHMENT_TRACKING_FOLDER_NAME}/${convertedSafeFilename}`
-						);
-					} catch (err) {
-						await this.writeToErrorLogFile(err);
-						await this.writeToVerboseLogFile(
-							"LOG: Could not delete " +
-								`${ATTACHMENT_TRACKING_FOLDER_NAME}/${convertedSafeFilename}`
-						);
-					}
-				}
-
-				try {
-					if (!this.connectedToInternet) {
-						console.log(
-							"ERROR: Connectivity lost, not deleting files from Google Drive..."
-						);
-						await this.writeToVerboseLogFile(
-							"LOG: Connectivity lost, not deleting files from Google Drive"
-						);
-						let id: any;
-						this.settings.filesList.map((file, index) => {
-							if (file.name == e.path) {
-								id = file.id;
-							}
-						});
-						await this.writeToVerboseLogFile(
-							"LOG: deleting while offline"
-						);
-						this.pendingSyncItems.push({
-							fileID: id,
-							action: "DELETE",
-							timeStamp: new Date().toString(),
-						});
-						this.renamedWhileOffline.delete(e.path);
-						if (id) this.finalNamesForFileID.delete(id);
-						await this.writeToPendingSyncFile();
-						return;
-					}
-					if (this.settings.refresh) return;
-					var id;
-					this.settings.filesList.map((file) => {
-						if (file.name == e.path) {
-							id = file.id;
-						}
-					});
-					this.deletingList.push(e.path);
-
-					await this.writeToVerboseLogFile(
-						"LOG: deleting while online"
-					);
-					var successful = await deleteFile(
-						this.settings.accessToken,
-						id
-					);
-					if (successful) new Notice("File deleted!"); // only when actual file from the drive was deleted
-
-					this.deletingList.splice(
-						this.deletingList.indexOf(e.path),
-						1
-					);
-
-					await this.refreshFilesListInDriveAndStoreInSettings();
-				} catch (err) {
-					await this.notifyError();
-					await this.checkForConnectivity();
-					await this.writeToErrorLogFile(err);
-					this.deletingList = [];
-				}
+				if (!(e instanceof TFile) || !this.settings?.vaultId || ignoreFiles.includes(e.path)) return;
+				this.deletions.deleted(e, this.layoutReady && this.settings.vaultInit &&
+					!this.isInBlacklist(e) && !this.renamingList.includes(e.path) &&
+					!this.syncQueue.includes(e.path) && this.currentlyUploading !== e.path);
+				if (e.extension === "md") this.notes.forget(e.path);
 			})
 		);
 		this.registerEvent(
