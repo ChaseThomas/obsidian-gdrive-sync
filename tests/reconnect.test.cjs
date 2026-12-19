@@ -792,3 +792,53 @@ test("an uploaded note can be deleted even when its generated sync header differ
 	await mac.refresh();
 	assert.equal(drive.writes.length, 1);
 });
+
+test("manual download pulls a new Drive daily note even before the listing refreshes", async () => {
+	const f = await setup({ path: dailyPath, initial: "", emptyDrive: true });
+	f.plugin.cloudFiles = [];
+	f.remote.modifiedTime = "2026-12-19T01:30:00Z";
+	f.onRequest = request => {
+		if (request.url.includes("alt=media")) {
+			return { arrayBuffer: new TextEncoder().encode("New text from the phone").buffer };
+		}
+		const query = new URL(request.url).searchParams.get("q");
+		if (query) {
+			assert.match(query, /name = 'Daily Notes\/December 18th, 2026.md'/);
+			return { json: { files: [f.remote] } };
+		}
+	};
+	await f.plugin["drive-download-current"]();
+	assert.equal(f.read(), "New text from the phone");
+	assert.ok(f.notices.includes("Download complete."));
+});
+
+test("manual and automatic downloads do not overwrite one another or report a false edit", async () => {
+	const f = await setup();
+	let startMedia;
+	let finishMedia;
+	const mediaStarted = new Promise(resolve => { startMedia = resolve; });
+	f.onRequest = request => {
+		if (!request.url.includes("alt=media")) return;
+		startMedia();
+		return new Promise(resolve => { finishMedia = resolve; });
+	};
+	const manual = f.plugin["drive-download-current"]();
+	await mediaStarted;
+	await f.plugin.getLatestContent(f.file);
+	await f.plugin["drive-download-current"]();
+	assert.ok(f.notices.includes("A download check is already in progress for this note."));
+	finishMedia({ arrayBuffer: new TextEncoder().encode("New text from the phone").buffer });
+	await manual;
+	assert.equal(f.read(), "New text from the phone");
+	assert.equal(f.requests.filter(request => request.url.includes("alt=media")).length, 1);
+});
+
+test("manual download distinguishes a blank cloud copy from unsaved local edits", async () => {
+	const f = await setup();
+	f.onRequest = request => {
+		if (request.url.includes("alt=media")) return { arrayBuffer: new ArrayBuffer(0) };
+	};
+	await f.plugin["drive-download-current"]();
+	assert.equal(f.read(), original);
+	assert.ok(f.notices.includes("The Drive copy is blank. Kept the local text."));
+});

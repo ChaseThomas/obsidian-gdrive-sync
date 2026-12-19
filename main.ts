@@ -17,6 +17,7 @@ import {
 import axios from "axios";
 import ShortUniqueId from "short-unique-id";
 import {
+	findNotesByPath,
 	getFile,
 	getFileInfo,
 	getFilesList,
@@ -218,6 +219,7 @@ export default class driveSyncPlugin extends Plugin {
 	layoutReady: boolean = false;
 	notes: NoteSync;
 	private readonly downloadingNewPaths = new Set<string>();
+	private readonly noteDownloads = new Set<string>();
 
 	private async createDownloadedFile(path: string, bytes: ArrayBuffer) {
 		this.downloadingNewPaths.add(path);
@@ -798,16 +800,39 @@ export default class driveSyncPlugin extends Plugin {
 				return;
 			}
 			if (file?.extension === "md") {
-				const matches = this.settings?.filesList.filter(entry => entry.name === file.path);
-				if (matches?.length > 1) {
-					await this.notes.queueDuplicate(file, matches, !!forced);
+				const path = file.path;
+				if (this.isInBlacklist(file)) return;
+				if (!this.connectedToInternet || this.completingPendingSync || this.pendingSync) {
+					if (forced) new Notice("Download paused while reconnecting. Try again once sync is online.");
 					return;
 				}
-				const remote = this.remoteNote(file.path);
-				if (!remote || !this.connectedToInternet || this.completingPendingSync || this.pendingSync) return;
-				const applied = await this.notes.download(file, this.settings.accessToken, remote, !!forced);
-				if (forced) new Notice(applied ? "Download complete" : "Download paused to protect local edits");
-				return;
+				if (this.noteDownloads.has(path)) {
+					if (forced) new Notice("A download check is already in progress for this note.");
+					return;
+				}
+				this.noteDownloads.add(path);
+				try {
+					const matches = forced
+						? await findNotesByPath(this.settings.accessToken, this.settings.vaultId, path)
+						: this.settings.filesList.filter(entry => entry.name === path);
+					if (file.path !== path || this.app.vault.getAbstractFileByPath(path) !== file) {
+						if (forced) new Notice("Download paused because the local file moved or changed.");
+						return;
+					}
+					if (matches.length > 1) {
+						await this.notes.queueDuplicate(file, matches, !!forced);
+						return;
+					}
+					if (!matches.length) {
+						if (forced) new Notice("Drive has no copy of this note yet.");
+						return;
+					}
+					const outcome = await this.notes.download(file, this.settings.accessToken, matches[0], !!forced);
+					if (forced) new Notice(outcome);
+					return;
+				} finally {
+					this.noteDownloads.delete(path);
+				}
 			}
 			await this.writeToVerboseLogFile("LOG: Entering getLatestContent");
 			if (!this.connectedToInternet) {
@@ -1945,7 +1970,8 @@ export default class driveSyncPlugin extends Plugin {
 					return;
 				}
 				var ufile = this.app.workspace.getActiveFile()!;
-				if (!this.cloudFiles.includes(ufile?.path!)) {
+				if (!ufile) return;
+				if (ufile.extension !== "md" && !this.cloudFiles.includes(ufile.path)) {
 					new Notice(
 						"This file doesn't exist on Google Drive. Please upload it first."
 					);
@@ -2032,7 +2058,8 @@ export default class driveSyncPlugin extends Plugin {
 					return;
 				}
 				var ufile = this.app.workspace.getActiveFile()!;
-				if (!this.cloudFiles.includes(ufile?.path!)) {
+				if (!ufile) return;
+				if (ufile.extension !== "md" && !this.cloudFiles.includes(ufile.path)) {
 					new Notice(
 						"This file doesn't exist on Google Drive. Please upload it first."
 					);

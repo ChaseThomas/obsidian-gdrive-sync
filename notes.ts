@@ -390,18 +390,23 @@ export class NoteSync {
 
 	async download(file: TFile, token: string, remote: RemoteNote, forced: boolean) {
 		const path = file.path;
-		if (this.protectedPath(path)) return false;
+		if (this.protectedPath(path)) return "Download paused while this note has local edits waiting to sync.";
 		const revision = this.revisions.get(path);
 		const before = await this.app.vault.read(file);
-		if (this.protectedPath(path) || !this.matchesEditor(file, before)) return false;
+		if (this.protectedPath(path) || !this.matchesEditor(file, before)) {
+			return "Download paused because the local editor and saved note may differ.";
+		}
 		const confirmed = localStorage.getItem(this.key + ":" + path);
 		const stamp = before.match(/^lastSync:\s*(.+)$/m)?.[1];
 		const newer = confirmed
 			? Date.parse(remote.modifiedTime) > Date.parse(confirmed)
 			: stamp && Date.parse(remote.modifiedTime) > Date.parse(stamp) + 3000;
-		if (!forced && !newer && noteContent(before)) return false;
+		if (!forced && !newer && noteContent(before)) return "This note is up to date.";
 		const incoming = await this.readRemote(token, remote);
-		if (!noteContent(incoming) && noteContent(before)) return false;
-		return this.applyDownload(file, before, incoming, remote, revision);
+		if (!noteContent(incoming) && noteContent(before)) return "The Drive copy is blank. Kept the local text.";
+		if (incoming === before && confirmed === remote.modifiedTime) return "This note is up to date.";
+		return await this.applyDownload(file, before, incoming, remote, revision)
+			? "Download complete."
+			: "Download paused because the local note changed during the pull.";
 	}
 }
