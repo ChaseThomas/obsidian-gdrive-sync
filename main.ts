@@ -194,6 +194,7 @@ export default class driveSyncPlugin extends Plugin {
 	currentlyUploading: string | null = null; // to mitigate the issue of deleting recently created file while its being uploaded and gets overlaped with the auto-trash function call
 	renamingList: string[] = [];
 	deletingList: string[] = [];
+	private readonly locallyTrashedRemoteFiles = new WeakSet<TFile>();
 	statusBarItem = this.addStatusBarItem().createEl("span", "sync_icon_still");
 	pendingSync: boolean = false;
 	connectedToInternet: boolean = false;
@@ -612,7 +613,10 @@ export default class driveSyncPlugin extends Plugin {
 			} else {
 				this.alreadyRefreshing = true;
 			}
-			await this.refreshFilesListInDriveAndStoreInSettings();
+			if (!await this.refreshFilesListInDriveAndStoreInSettings()) {
+				this.alreadyRefreshing = false;
+				return;
+			}
 			/* refresh both the files list */
 			this.cloudFiles = [];
 			this.localFiles = [];
@@ -636,7 +640,7 @@ export default class driveSyncPlugin extends Plugin {
 				"LOG: Deleting files in refreshAll"
 			);
 			/* delete tracked but not-in-drive-anymore files */
-			this.app.vault.getFiles().map(async (file) => {
+			for (const file of this.cloudFiles.length ? this.app.vault.getFiles() : []) {
 				if (
 					!this.cloudFiles.includes(file.path) &&
 					!this.renamingList.includes(file.path) &&
@@ -645,7 +649,8 @@ export default class driveSyncPlugin extends Plugin {
 				) {
 					if (file.extension != "md") {
 						if (await this.isAttachmentSynced(file.path)) {
-							this.app.vault.trash(file, false);
+							this.locallyTrashedRemoteFiles.add(file);
+							await this.app.vault.trash(file, false);
 							let convertedSafeFilename = file.path.replace(
 								/\//g,
 								"."
@@ -661,16 +666,17 @@ export default class driveSyncPlugin extends Plugin {
 										`${ATTACHMENT_TRACKING_FOLDER_NAME}/${convertedSafeFilename}`
 								);
 							}
-							return;
+							continue;
 						}
 					}
 					var content = await this.app.vault.read(file);
 					if (driveDataPattern.test(content) && !this.notes.protectedPath(file.path) &&
 						this.app.workspace.getActiveFile() !== file) {
-						this.app.vault.trash(file, false);
+						this.locallyTrashedRemoteFiles.add(file);
+						await this.app.vault.trash(file, false);
 					}
 				}
-			});
+			}
 
 			await this.writeToVerboseLogFile(
 				"LOG: Downloading missing files in refreshAll"
@@ -1073,7 +1079,7 @@ export default class driveSyncPlugin extends Plugin {
 	};
 	refreshFilesListInDriveAndStoreInSettings = async () => {
 		if (this.haltAllOperations) {
-			return;
+			return false;
 		}
 		/*
 		fetches all the files that are backed-up in drive and
@@ -1094,11 +1100,13 @@ export default class driveSyncPlugin extends Plugin {
 			this.notifyError();
 			this.checkForConnectivity();
 			await this.writeToErrorLogFile(err);
+			return false;
 		}
-		this.saveSettings();
+		await this.saveSettings();
 		await this.writeToVerboseLogFile(
 			"LOG: Exiting refreshFilesListInDriveAndStoreInSettings"
 		);
+		return true;
 	};
 
 	writeToErrorLogFile = async (log: Error) => {
@@ -1712,7 +1720,8 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on("delete", async (e) => {
-				if (ignoreFiles.includes(e.path)) {
+				if (ignoreFiles.includes(e.path) ||
+					(e instanceof TFile && this.locallyTrashedRemoteFiles.delete(e))) {
 					return;
 				}
 				// if (this.isInBlacklist(e)) {

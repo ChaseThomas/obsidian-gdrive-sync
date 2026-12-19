@@ -45,7 +45,8 @@ async function setup() {
 		requestUrl: async request => {
 			requests.push(request);
 			if (request.method === "DELETE") throw Error("Unexpected deletion");
-			if (fixture.onRequest) await fixture.onRequest(request);
+			const response = await fixture.onRequest?.(request);
+			if (response) return response;
 			if (request.url.includes("alt=media")) {
 				return { arrayBuffer: new TextEncoder().encode("remote text").buffer };
 			}
@@ -257,4 +258,74 @@ test("edits during actual offline replay survive the first automatic pull", asyn
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(f.read(), original + " plus a new paragraph");
 	assert.equal(f.requests.some(r => r.url.includes("alt=media")), false);
+});
+
+test("refresh retains a tracked local note listed after the first 1,000 items", async () => {
+	const f = await setup();
+	const firstPage = Array.from({ length: 1000 }, (_, index) => ({
+		id: String(index), name: "Other-" + index + ".md",
+	}));
+	f.plugin.settings.blacklistPaths = ["Other-"];
+	f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
+	f.workspace.getActiveFile = () => null;
+	const trashed = [];
+	f.vault.trash = async file => { trashed.push(file.path); };
+	f.onRequest = request => {
+		const params = new URL(request.url).searchParams;
+		assert.ok(params.get("fields").includes("nextPageToken"));
+		assert.equal(params.get("pageSize"), "1000");
+		assert.match(params.get("q"), /'fake' in parents/);
+		const token = params.get("pageToken");
+		if (token === "page +/= two") return { json: { files: [], nextPageToken: "three" } };
+		if (token === "three") return { json: { files: [cloud] } };
+		assert.equal(token, null);
+		return { json: { files: firstPage, nextPageToken: "page +/= two" } };
+	};
+	await f.plugin.refreshAll();
+	assert.equal(f.requests.length, 3);
+	assert.equal(f.plugin.settings.filesList.length, 1001);
+	assert.deepEqual(trashed, []);
+	assert.equal(f.read(), original);
+});
+
+for (const mode of ["failed page", "incomplete search", "repeated token", "empty folder"]) {
+	test("refresh preserves local notes on " + mode, async () => {
+		const f = await setup();
+		const previous = [{ id: "cached", name: "Cached.md" }];
+		f.plugin.settings.filesList = previous;
+		f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
+		f.plugin.settings.blacklistPaths = ["Cached.md"];
+		f.plugin.checkForConnectivity = async () => {};
+		f.workspace.getActiveFile = () => null;
+		const trashed = [];
+		f.vault.trash = async file => { trashed.push(file.path); };
+		f.onRequest = request => {
+			const token = new URL(request.url).searchParams.get("pageToken");
+			if (mode === "empty folder") return { json: { files: [] } };
+			if (!token || mode === "repeated token") return { json: { files: [], nextPageToken: "next" } };
+			if (mode === "failed page") throw Error("Drive unavailable");
+			return { json: { files: [cloud], incompleteSearch: true } };
+		};
+		await f.plugin.refreshAll();
+		assert.equal(f.requests.length, mode === "empty folder" ? 1 : 2);
+		if (mode !== "empty folder") assert.equal(f.plugin.settings.filesList, previous);
+		assert.deepEqual(trashed, []);
+		assert.equal(f.read(), original);
+	});
+}
+
+test("a confirmed remote removal does not send a delete back to Drive", async () => {
+	const f = await setup();
+	f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
+	f.plugin.settings.blacklistPaths = ["Other.md"];
+	f.workspace.getActiveFile = () => null;
+	let trashed = false;
+	f.vault.trash = async file => {
+		trashed = true;
+		await f.events.delete(file);
+	};
+	f.onRequest = () => ({ json: { files: [{ id: "other", name: "Other.md" }] } });
+	await f.plugin.refreshAll();
+	assert.equal(trashed, true);
+	assert.deepEqual(f.requests.map(request => request.method), ["GET"]);
 });

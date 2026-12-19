@@ -4,27 +4,48 @@ const newError = (actionName, err) => {
 	return new Error(`ERROR: Unable to complete action: - ${actionName} => ${err.name} - ${err.message} - ${err.stack}`)
 }
 
-const getVaultId = async (accessToken, vault, root = null) => {
-	try {
-		const response = await requestUrl({
-			url:
-				"https://www.googleapis.com/drive/v3/files?q=mimeType%20%3D%20'application%2Fvnd.google-apps.folder'" +
-				(root != null ? `%20and%20'${root}'%20in%20parents` : ""),
+// Keep all pages local until Drive has confirmed a complete result.
+const listDriveFiles = async (accessToken, query, fileFields, orderBy) => {
+	const params = new URLSearchParams({
+		fields: "nextPageToken,incompleteSearch,files(" + fileFields + ")",
+		pageSize: "1000",
+	});
+	if (query) params.set("q", query);
+	if (orderBy) params.set("orderBy", orderBy);
+
+	const files = [];
+	const seenTokens = new Set();
+	do {
+		const { json } = await requestUrl({
+			url: "https://www.googleapis.com/drive/v3/files?" + params.toString(),
 			method: "GET",
 			headers: {
 				Authorization: `Bearer ${accessToken}`,
 				Accept: "application/json",
 			},
-		}).catch((e) => console.log(e));
-		const list = response.json.files;
-		var vaultFolder = list.filter((file) => file.name == vault);
-		var vaultId = vaultFolder.length ? vaultFolder[0].id : "NOT FOUND";
-		return vaultId;
-	} catch (err) {
-		console.log(err);
-		throw newError("getVaultId", err);
+		});
+		if (!Array.isArray(json?.files) || json.incompleteSearch) {
+			throw new Error("Drive returned an incomplete file listing");
+		}
+		for (const file of json.files) {
+			if (!file || typeof file.id !== "string" || typeof file.name !== "string") {
+				throw new Error("Drive returned an invalid entry in the file listing");
+			}
+			files.push(file);
+		}
+		const nextPageToken = json.nextPageToken;
+		if (!nextPageToken) return files;
+		if (typeof nextPageToken !== "string" || seenTokens.has(nextPageToken)) {
+			throw new Error("Drive returned an invalid pagination token");
+		}
+		seenTokens.add(nextPageToken);
+		params.set("pageToken", nextPageToken);
+	} while (true);
+};
 
-	}
+const getVaultId = async (accessToken, vault, root = null) => {
+	const folders = await getFoldersList(accessToken, root);
+	return folders.find(folder => folder.name === vault)?.id ?? "NOT FOUND";
 };
 
 /** @param {string | null} [parentId] */
@@ -165,86 +186,17 @@ const uploadFolder = async (accessToken, foldername, rootId = null) => {
 };
 
 const getFilesList = async (accessToken, vault) => {
-	try {
-		const response = await requestUrl({
-			url:
-				"https://www.googleapis.com/drive/v3/files" +
-				(vault != null
-					? `?q='${vault}'%20in%20parents&fields=files(name%2CmodifiedTime%2CmimeType%2Cid)&pageSize=1000`
-					: ""),
-			method: "GET",
-			headers: {
-				Authorization: `Bearer ${accessToken}`,
-				Accept: "application/json",
-			},
-			contentType: "application/json",
-		});
-		let files = response.json.files;
-		let isNextPageAvailable = response.json.nextPageToken ? true : false;
-		let nextPageToken = response.json.nextPageToken;
-		while (isNextPageAvailable) {
-			const response = await requestUrl({
-				url:
-					"https://www.googleapis.com/drive/v3/files" +
-					(vault != null
-						? `?q='${vault}'%20in%20parents&fields=files(name%2CmodifiedTime%2CmimeType%2Cid)&pageSize=1000`
-						: "") +
-					`&pageToken=${nextPageToken}`,
-				method: "GET",
-				headers: {
-					Authorization: `Bearer ${accessToken}`,
-					Accept: "application/json",
-				},
-				contentType: "application/json",
-			});
-			files = files.concat(response.json.files);
-			isNextPageAvailable = response.json.nextPageToken ? true : false;
-			nextPageToken = response.json.nextPageToken;
-		}
-		return files;
-	} catch (err) {
-		console.log(err);
-		throw newError("getFilesList", err);
-	}
+	if (!vault || vault === "NOT FOUND") throw new Error("No Drive vault selected");
+	return listDriveFiles(accessToken, "trashed = false and '" + vault + "' in parents",
+		"name,modifiedTime,mimeType,id");
 };
 
 const getFoldersList = async (accessToken, vault = null) => {
-	try {
-		const response = await requestUrl({
-			url:
-				"https://www.googleapis.com/drive/v3/files?q=mimeType%3D%27application%2Fvnd.google-apps.folder%27" +
-				(vault != null ? `%20and%20'${vault}'%20in%20parents` : "") + "&fields=files(name%2Cid)&orderBy=createdTime&pageSize=1000",
-			method: "GET",
-			headers: {
-				Authorization: `Bearer ${accessToken}`,
-				Accept: "application/json",
-			},
-		});
-		let folders = response.json.files;
-		console.log(folders);
-		let isNextPageAvailable = response.json.nextPageToken ? true : false;
-		let nextPageToken = response.json.nextPageToken;
-		while (isNextPageAvailable) {
-			const response = await requestUrl({
-				url:
-					"https://www.googleapis.com/drive/v3/files?q=mimeType%3D%27application%2Fvnd.google-apps.folder%27" +
-					(vault != null ? `%20and%20'${vault}'%20in%20parents` : "") + "&fields=files(name%2Cid)&orderBy=createdTime&pageSize=1000" +
-					`&pageToken=${nextPageToken}`,
-				method: "GET",
-				headers: {
-					Authorization: `Bearer ${accessToken}`,
-				},
-			});
-			folders = folders.concat(response.json.files);
-			isNextPageAvailable = response.json.nextPageToken ? true : false;
-			nextPageToken = response.json.nextPageToken;
-		}
-		return folders;
-	} catch (err) {
-		console.log(err);
-		throw newError("getFoldersList", err);
-	}
+	const query = "trashed = false and mimeType = 'application/vnd.google-apps.folder'" +
+		(vault != null ? " and '" + vault + "' in parents" : "");
+	return listDriveFiles(accessToken, query, "name,id", "createdTime");
 };
+
 const getFile = async (accessToken, fileId) => {
 	try {
 		const responseBuffer = await requestUrl({
