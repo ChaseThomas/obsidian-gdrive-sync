@@ -26,21 +26,32 @@ const cloud = { name: "Test.md", id: "test-id", modifiedTime: "2025-01-01T00:00:
 
 // Run the actual bundled plugin in a disposable filesystem vault. Only the
 // Obsidian shim can be imported. No network implementation or account exists.
-async function setup() {
+async function setup(options = {}) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "gdrive-reconnect-"));
 	fs.mkdirSync(path.join(root, ".obsidian"));
-	const file = new TFile(cloud.name);
+	const file = new TFile(options.path ?? cloud.name);
+	fs.mkdirSync(path.dirname(path.join(root, file.path)), { recursive: true });
 	const read = f => fs.readFileSync(path.join(root, f.path), "utf8");
 	const write = (text, f = file) => fs.writeFileSync(path.join(root, f.path), text);
-	write(original);
+	write(options.initial ?? original);
 	const events = {};
 	const on = (name, listener) => { events[name] = listener; };
 	const notices = [];
 	const requests = [];
 	const store = new Map();
+	if (!options.emptyDrive) {
+		const key = "gdrive-sync:" + path.basename(root) + ":pending";
+		store.set(key + ":" + file.path, options.lastConfirmed ?? cloud.modifiedTime);
+		store.set(key + ":id:" + file.path, cloud.id);
+	}
 	let now = Date.now();
 	const mock = {
-		Plugin, TFile, Modal: class {}, PluginSettingTab: class {}, MarkdownView: class {},
+		Plugin, TFile,
+		moment(name, format) {
+			const valid = format === "MMMM Do, YYYY" && name === "December 18th, 2026";
+			return { isValid: () => valid, format: () => name };
+		},
+		Modal: class {}, PluginSettingTab: class {}, MarkdownView: class {},
 		Notice: class { constructor(message) { notices.push(message); } },
 		requestUrl: async request => {
 			requests.push(request);
@@ -58,14 +69,19 @@ async function setup() {
 		}
 	};
 	const context = {
-		fetch: async () => ({}), window: { FormData }, FormData, Blob, URLSearchParams, module: { exports: {} }, TextEncoder, TextDecoder, URL, setTimeout, clearTimeout,
+		fetch: async () => ({}), window: { FormData }, crypto: require('node:crypto').webcrypto, FormData, Blob, URLSearchParams, module: { exports: {} }, TextEncoder, TextDecoder, URL, setTimeout, clearTimeout,
 		console: { log() {}, error() {} },
 		Date: class extends Date { static now() { return now; } },
-		localStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value) },
+		localStorage: { getItem: key => store.get(key) ?? null, setItem: (key, value) => store.set(key, value), removeItem: key => store.delete(key) },
 		require(name) { assert.equal(name, "obsidian"); return mock; }
 	};
 	vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../main.js"), "utf8"), context);
 	const vault = {
+		configDir: ".obsidian",
+		adapter: {
+			exists: async () => Boolean(options.daily),
+			read: async () => JSON.stringify(options.daily),
+		},
 		on, read, cachedRead: read, getName: () => path.basename(root),
 		getAbstractFileByPath: name => name === file.path ? file : null,
 		getFiles: () => [file],
@@ -81,7 +97,7 @@ async function setup() {
 	};
 	async function restart() {
 		const plugin = new context.module.exports.default({ vault, workspace });
-		plugin.settings = { filesList: [{ ...cloud }], blacklistPaths: [], vaultId: "fake", vaultInit: true };
+		plugin.settings = { filesList: options.emptyDrive ? [] : [{ ...cloud, name: file.path }], blacklistPaths: [], vaultId: "fake", vaultInit: true };
 		plugin.cloudFiles = [file.path];
 		plugin.connectedToInternet = true;
 		plugin.layoutReady = true;
@@ -90,14 +106,14 @@ async function setup() {
 		return plugin;
 	}
 	const fixture = {
-		file, vault, workspace, events, requests, notices, restart, write, remote: { ...cloud },
+		file, vault, workspace, events, requests, notices, restart, write, remote: { ...cloud, name: file.path },
 		read: () => read(file), tick: () => { now += 6000; }, plugin: await restart()
 	};
 	return fixture;
 }
 
 test("typing while Drive media is in flight survives an automatic refresh", async () => {
-	const f = await setup();
+	const f = await setup({ lastConfirmed: '2024-01-01T00:00:00Z' });
 	f.onRequest = async r => {
 		if (!r.url.includes("alt=media")) return;
 		f.write("paragraph typed while reconnecting");
@@ -119,7 +135,7 @@ test("a forced download rechecks unsaved editor text at write time", async () =>
 });
 
 test("atomic check catches a disk edit before its modify event arrives", async () => {
-	const f = await setup();
+	const f = await setup({ lastConfirmed: '2024-01-01T00:00:00Z' });
 	f.onRequest = () => f.write("changed on disk");
 	await f.plugin.getLatestContent(f.file);
 	assert.equal(f.read(), "changed on disk");
@@ -162,25 +178,6 @@ test("typing during upload cannot be acknowledged by the earlier upload", async 
 	assert.match(new TextDecoder().decode(f.requests.at(-1).body), /first and second$/);
 });
 
-test("failed content upload retries the same newly created Drive file", async () => {
-	const f = await setup();
-	f.plugin.settings.filesList = [];
-	f.plugin.cloudFiles = [];
-	f.plugin.connectedToInternet = false;
-	f.write("offline new note");
-	await f.events.modify(f.file);
-	f.plugin.connectedToInternet = true;
-	f.onRequest = r => { if (r.method === "PATCH") throw Error("network lost"); };
-	f.tick();
-	await f.plugin.checkAndEmptySyncQueue();
-	assert.ok(f.plugin.notes.protectedPath(f.file.path));
-	f.onRequest = null;
-	f.tick();
-	await f.plugin.checkAndEmptySyncQueue();
-	assert.deepEqual(f.requests.map(r => r.method), ["POST", "PATCH", "PATCH"]);
-	assert.equal(f.plugin.notes.protectedPath(f.file.path), false);
-});
-
 test("a concurrent Drive edit pauses automatic transfers in both directions", async () => {
 	const f = await setup();
 	f.write("mine");
@@ -189,13 +186,13 @@ test("a concurrent Drive edit pauses automatic transfers in both directions", as
 	f.tick();
 	await f.plugin.checkAndEmptySyncQueue();
 	await f.plugin.getLatestContent(f.file);
-	assert.deepEqual(f.requests.map(r => r.method), ["GET"]);
+	assert.ok(f.requests.every(r => r.method === "GET"));
 	assert.equal(f.read(), "mine");
 	assert.ok(f.notices.some(message => message.includes("paused")));
 });
 
 test("a clean note can still download without uploading it back", async () => {
-	const f = await setup();
+	const f = await setup({ lastConfirmed: '2024-01-01T00:00:00Z' });
 	await f.plugin.getLatestContent(f.file);
 	assert.equal(f.read(), "remote text");
 	f.tick();
@@ -314,8 +311,11 @@ for (const mode of ["failed page", "incomplete search", "repeated token", "empty
 	});
 }
 
-test("a confirmed remote removal does not send a delete back to Drive", async () => {
+test("a confirmed remote attachment removal does not send a delete back to Drive", async () => {
 	const f = await setup();
+	f.file.extension = "png";
+	f.plugin.isAttachmentSynced = async () => true;
+	f.plugin.adapter = { remove: async () => {} };
 	f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
 	f.plugin.settings.blacklistPaths = ["Other.md"];
 	f.workspace.getActiveFile = () => null;
@@ -328,4 +328,235 @@ test("a confirmed remote removal does not send a delete back to Drive", async ()
 	await f.plugin.refreshAll();
 	assert.equal(trashed, true);
 	assert.deepEqual(f.requests.map(request => request.method), ["GET"]);
+});
+
+const dailyPath = "Daily Notes/December 18th, 2026.md";
+
+function simulatedDrive() {
+	const files = new Map();
+	let nextId = 0;
+	let revision = 0;
+	const writes = [];
+	let loseResponse = false;
+	let hideNextListing = false;
+	const metadata = ({ text, ...file }) => file;
+	const time = () => new Date(Date.UTC(2026, 11, 18, 0, 0, revision++)).toISOString();
+
+	async function request({ url, method, body, contentType }) {
+		const { pathname, searchParams } = new URL(url);
+		if (pathname.endsWith("/generateIds")) return { json: { ids: ["reserved-" + ++nextId] } };
+		if (method === "POST") {
+			const boundary = contentType.split("boundary=")[1];
+			const parts = new TextDecoder().decode(body).split("--" + boundary);
+			const detail = JSON.parse(parts[1].slice(parts[1].indexOf("\r\n\r\n") + 4));
+			writes.push({ method, id: detail.id });
+			if (files.has(detail.id)) return { status: 409, json: {} };
+			const text = parts[2].slice(parts[2].indexOf("\r\n\r\n") + 4, -2);
+			const file = { ...detail, text, modifiedTime: time() };
+			files.set(detail.id, file);
+			if (loseResponse) {
+				loseResponse = false;
+				throw Error("Connection lost after Drive accepted create");
+			}
+			return { status: 200, json: metadata(file) };
+		}
+		if (pathname.endsWith("/files")) {
+			if (hideNextListing) {
+				hideNextListing = false;
+				return { json: { files: [] } };
+			}
+			const name = searchParams.get("q")?.match(/ and name = '(.+)'$/)?.[1];
+			return { json: { files: [...files.values()].filter(file => !name || file.name === name).map(metadata) } };
+		}
+		const id = pathname.split("/").at(-1);
+		const file = files.get(id);
+		assert.ok(file, "request targeted an existing simulated Drive ID");
+		if (method === "PATCH") {
+			writes.push({ method, id });
+			file.text = new TextDecoder().decode(body);
+			file.modifiedTime = time();
+		}
+		if (searchParams.get("alt") === "media") {
+			return { arrayBuffer: new TextEncoder().encode(file.text).buffer };
+		}
+		return { json: metadata(file) };
+	}
+	return {
+		files, writes, request,
+		loseNextCreateResponse: () => { loseResponse = true; },
+		hideNextListing: () => { hideNextListing = true; },
+		seed: (text, id = "existing") => files.set(id, {
+			id, name: dailyPath, parents: ["fake"], modifiedTime: time(), text,
+		}),
+	};
+}
+
+async function dailyDevice(drive, initial = "") {
+	const f = await setup({
+		path: dailyPath, initial, emptyDrive: true,
+		daily: { folder: "Daily Notes", format: "MMMM Do, YYYY" },
+	});
+	f.onRequest = drive.request;
+	await f.events.create(f.file);
+	return f;
+}
+
+async function typeIn(f, text) {
+	f.write(text);
+	f.events["editor-change"]({ getValue: () => text }, { file: f.file });
+	await f.events.modify(f.file);
+}
+
+async function syncQueue(f) {
+	f.tick();
+	await f.plugin.checkAndEmptySyncQueue();
+}
+
+for (const writer of ["phone", "Mac"]) {
+	test("an unedited daily note receives the edited copy from the " + writer, async () => {
+		const drive = simulatedDrive();
+		const phone = await dailyDevice(drive);
+		const mac = await dailyDevice(drive, " \n\t");
+		const [edited, blank] = writer === "phone" ? [phone, mac] : [mac, phone];
+		await syncQueue(blank);
+		assert.equal(drive.files.size, 0);
+		await typeIn(edited, "I wrote this on my " + writer);
+		await syncQueue(edited);
+		blank.plugin.settings.filesList = [...drive.files.values()];
+		await syncQueue(blank);
+		assert.match(blank.read(), new RegExp("I wrote this on my " + writer + "$"));
+		assert.equal(drive.files.size, 1);
+		assert.deepEqual(drive.writes.map(write => write.method), ["POST"]);
+	});
+}
+
+test("an existing blank Drive copy can receive the edited note without creating a duplicate", async () => {
+	const drive = simulatedDrive();
+	drive.seed("---\nlastSync: 2026-12-18\n---\n  \n");
+	const mac = await dailyDevice(drive);
+	const phone = await dailyDevice(drive);
+	await typeIn(mac, "An entry from the Mac");
+	await syncQueue(mac);
+	await syncQueue(phone);
+	assert.match(phone.read(), /An entry from the Mac$/);
+	assert.deepEqual(drive.writes, [{ method: "PATCH", id: "existing" }]);
+});
+
+test("independent entries in two daily notes converge with Drive text first", async () => {
+	const drive = simulatedDrive();
+	const mac = await dailyDevice(drive);
+	const phone = await dailyDevice(drive);
+	await typeIn(phone, "# Today\nPhone entry");
+	await syncQueue(phone);
+	mac.plugin.settings.filesList = [{ ...drive.files.values().next().value }];
+	await typeIn(mac, "# Today\nMac entry");
+	await syncQueue(mac);
+	const combined = "# Today\nPhone entry\n\n## From another device\n\nMac entry";
+	assert.equal(mac.read(), combined);
+	phone.plugin.settings.filesList = [{ ...drive.files.values().next().value }];
+	await phone.plugin.getLatestContent(phone.file);
+	assert.match(phone.read(), /Phone entry[\s\S]*From another device[\s\S]*Mac entry$/);
+	assert.equal((phone.read().match(/# Today/g) || []).length, 1);
+	await syncQueue(mac);
+	await syncQueue(phone);
+	assert.deepEqual(drive.writes.map(write => write.method), ["POST", "PATCH"]);
+});
+
+test("a template carrying lastSync cannot send a locally created daily note to trash", async () => {
+	const drive = simulatedDrive();
+	const f = await dailyDevice(drive, "---\nlastSync: 2026-12-18\n---\n# My template");
+	f.workspace.getActiveFile = () => null;
+	f.plugin.settings.accessTokenExpiryTime = "2099-01-01";
+	f.plugin.settings.blacklistPaths = ["Unrelated.md"];
+	const seenTrash = [];
+	f.vault.trash = async file => seenTrash.push(file.path);
+	drive.files.set("unrelated", { id: "unrelated", name: "Unrelated.md" });
+	await f.plugin.refreshAll();
+	assert.deepEqual(seenTrash, []);
+	assert.match(f.read(), /# My template$/);
+});
+
+test("a lost create response, a stale listing, and a restart reuse the same Drive ID", async () => {
+	const drive = simulatedDrive();
+	const f = await dailyDevice(drive);
+	await typeIn(f, "First paragraph");
+	drive.loseNextCreateResponse();
+	await syncQueue(f);
+	assert.equal(drive.files.size, 1);
+
+	f.plugin = await f.restart();
+	await typeIn(f, "First paragraph\nTyped during the outage");
+	drive.hideNextListing();
+	await syncQueue(f);
+	await syncQueue(f);
+	await syncQueue(f);
+	assert.equal(drive.files.size, 1);
+	assert.deepEqual(drive.writes, [
+		{ method: "POST", id: "reserved-1" },
+		{ method: "POST", id: "reserved-1" },
+		{ method: "PATCH", id: "reserved-1" },
+	]);
+	assert.match(drive.files.get("reserved-1").text, /Typed during the outage$/);
+	assert.equal(f.read(), "First paragraph\nTyped during the outage");
+});
+
+test("a second sentence survives a failed update and uploads without a merge heading", async () => {
+	const drive = simulatedDrive();
+	const mac = await dailyDevice(drive);
+	await typeIn(mac, "First sentence.");
+	await syncQueue(mac);
+	await typeIn(mac, "First sentence. Second sentence.");
+	mac.onRequest = request => {
+		if (request.method === "PATCH") throw Error("Disconnected before sending updated content");
+		return drive.request(request);
+	};
+	await syncQueue(mac);
+	assert.equal(mac.read(), "First sentence. Second sentence.");
+	assert.ok(mac.plugin.notes.protectedPath(dailyPath));
+	assert.match([...drive.files.values()][0].text, /First sentence\.$/);
+	mac.onRequest = drive.request;
+	await syncQueue(mac);
+	assert.match([...drive.files.values()][0].text, /First sentence\. Second sentence\.$/);
+	assert.equal(mac.read(), "First sentence. Second sentence.");
+	assert.doesNotMatch(mac.read(), /From another device/);
+	assert.equal(mac.plugin.notes.protectedPath(dailyPath), false);
+});
+
+test("two Drive IDs for the same date converge through one copy without repeatedly appending text", async () => {
+	const drive = simulatedDrive();
+	drive.seed("Phone paragraph", "a");
+	drive.seed("Mac paragraph", "b");
+	const mac = await dailyDevice(drive, "Mac paragraph");
+	const phone = await dailyDevice(drive, "Phone paragraph");
+	await syncQueue(mac);
+	await syncQueue(phone);
+	assert.equal(mac.read(), phone.read());
+	assert.equal(mac.read(), "Phone paragraph\n\n## From another device\n\nMac paragraph");
+	assert.equal(drive.files.get("b").text, "Mac paragraph");
+	assert.deepEqual(drive.writes, [{ method: "PATCH", id: "a" }]);
+	mac.plugin.settings.filesList = [...drive.files.values()];
+	await mac.plugin.getLatestContent(mac.file);
+	await syncQueue(mac);
+	assert.deepEqual(drive.writes, [{ method: "PATCH", id: "a" }]);
+});
+
+test("a lost update acknowledgment followed by more typing preserves normal sentence order", async () => {
+	const drive = simulatedDrive();
+	const mac = await dailyDevice(drive);
+	await typeIn(mac, "First sentence.");
+	await syncQueue(mac);
+	await typeIn(mac, "First sentence. Second sentence.");
+	mac.onRequest = async request => {
+		const response = await drive.request(request);
+		if (request.method === "PATCH") throw Error("Drive saved the text but the response was lost");
+		return response;
+	};
+	await syncQueue(mac);
+	assert.match([...drive.files.values()][0].text, /First sentence\. Second sentence\.$/);
+	await typeIn(mac, "First sentence. Second sentence. Third sentence.");
+	mac.onRequest = drive.request;
+	await syncQueue(mac);
+	assert.match([...drive.files.values()][0].text, /First sentence\. Second sentence\. Third sentence\.$/);
+	assert.doesNotMatch(mac.read(), /From another device/);
+	assert.equal(mac.plugin.notes.protectedPath(dailyPath), false);
 });

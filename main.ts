@@ -170,9 +170,6 @@ const DEFAULT_SETTINGS: driveValues = {
 	//syncQueue: false,
 };
 
-const metaPattern = /^---\n[\s\S]*---/;
-const driveDataPattern = /\nlastSync:.*\n/;
-
 interface pendingSyncItemInterface {
 	fileID?: string;
 	action: "UPLOAD" | "MODIFY" | "RENAME" | "DELETE";
@@ -212,17 +209,28 @@ export default class driveSyncPlugin extends Plugin {
 	attachmentTrackingInitializationComplete: boolean = false;
 	layoutReady: boolean = false;
 	notes: NoteSync;
+	private readonly downloadingNewPaths = new Set<string>();
+
+	private async createDownloadedFile(path: string, bytes: ArrayBuffer) {
+		this.downloadingNewPaths.add(path);
+		try {
+			return await this.app.vault.createBinary(path, bytes);
+		} finally {
+			this.downloadingNewPaths.delete(path);
+		}
+	}
 
 	private remoteNote(path: string) {
 		return this.settings?.filesList.find(file => file.name === path);
 	}
 
 	private async sendNote(file: TFile, manual = false) {
+		const matches = this.settings.filesList.filter(entry => entry.name === file.path);
 		const remote = this.remoteNote(file.path);
 		const confirmed = await this.notes.upload(file, this.settings.accessToken,
-			this.settings.vaultId, remote, manual);
+			this.settings.vaultId, remote, manual, matches.length > 1 ? matches : undefined);
 		if (!confirmed) return;
-		const current = this.remoteNote(confirmed.name);
+		const current = this.settings.filesList.find(file => file.id === confirmed.id);
 		if (current) Object.assign(current, confirmed);
 		else this.settings.filesList.push(confirmed);
 		if (!this.cloudFiles.includes(confirmed.name)) this.cloudFiles.push(confirmed.name);
@@ -628,7 +636,14 @@ export default class driveSyncPlugin extends Plugin {
 				.getFiles()
 				.map((file) => this.localFiles.push(file.path));
 
-			var toDownload = this.cloudFiles.filter(
+			const distinct = new Set<string>();
+			const duplicates = new Set<string>();
+			for (const name of this.cloudFiles) {
+				if (distinct.has(name)) duplicates.add(name);
+				distinct.add(name);
+			}
+
+			var toDownload = [...distinct].filter(
 				(file) =>
 					!this.localFiles.includes(file) && // is not currently in vault
 					!this.renamingList.includes(file) && // is not currently being renamed
@@ -639,7 +654,7 @@ export default class driveSyncPlugin extends Plugin {
 			await this.writeToVerboseLogFile(
 				"LOG: Deleting files in refreshAll"
 			);
-			/* delete tracked but not-in-drive-anymore files */
+			/* Reconcile tracked attachments. Absence alone cannot authorize trashing a Markdown note. */
 			for (const file of this.cloudFiles.length ? this.app.vault.getFiles() : []) {
 				if (
 					!this.cloudFiles.includes(file.path) &&
@@ -669,12 +684,6 @@ export default class driveSyncPlugin extends Plugin {
 							continue;
 						}
 					}
-					var content = await this.app.vault.read(file);
-					if (driveDataPattern.test(content) && !this.notes.protectedPath(file.path) &&
-						this.app.workspace.getActiveFile() !== file) {
-						this.locallyTrashedRemoteFiles.add(file);
-						await this.app.vault.trash(file, false);
-					}
 				}
 			}
 
@@ -687,22 +696,16 @@ export default class driveSyncPlugin extends Plugin {
 
 				this.settings.refresh = true;
 				for (const dFile of toDownload) {
-					var id;
-					this.settings.filesList.map((file: any) => {
-						//console.log(file.name);
-
-						if (file.name == dFile) {
-							id = file.id;
-						}
-					});
-					//console.log(id, dFile);
-
+					const matching = this.settings.filesList.filter(file => file.name === dFile);
+					if (duplicates.has(dFile) && dFile.endsWith(".md") && !await this.notes.isDailyNote(dFile)) continue;
+					const id = dFile.endsWith(".md") ? matching.map(file => file.id).sort()[0] : matching[matching.length - 1]?.id;
+					if (!id) continue;
 					var file = await getFile(this.settings.accessToken, id);
 					let isBinary =
 						file[0].split(".")[file[0].split(".").length - 1] !=
 						"md";
 					try {
-						await this.app.vault.createBinary(file[0], file[1]);
+						await this.createDownloadedFile(file[0], file[1]);
 						if (isBinary) {
 							let safeFilename = file[0].replace(/\//g, ".");
 							try {
@@ -734,7 +737,7 @@ export default class driveSyncPlugin extends Plugin {
 							}
 						}
 						try {
-							await this.app.vault.createBinary(file[0], file[1]);
+							await this.createDownloadedFile(file[0], file[1]);
 						} catch (err) {
 							await this.writeToVerboseLogFile(
 								"LOG: Couldn't create file and folder, details of path, file[0]: " +
@@ -745,6 +748,10 @@ export default class driveSyncPlugin extends Plugin {
 							await this.writeToErrorLogFile(err);
 							await this.notifyError();
 						}
+					}
+					if (duplicates.has(dFile) && dFile.endsWith(".md")) {
+						const local = this.app.vault.getAbstractFileByPath(dFile);
+						if (local instanceof TFile) await this.notes.queueDuplicate(local, matching, false);
 					}
 					new Notice(
 						`Downloaded ${toDownload.indexOf(dFile) + 1}/${
@@ -825,6 +832,11 @@ export default class driveSyncPlugin extends Plugin {
 				return;
 			}
 			if (file?.extension === "md") {
+				const matches = this.settings?.filesList.filter(entry => entry.name === file.path);
+				if (matches?.length > 1) {
+					await this.notes.queueDuplicate(file, matches, !!forced);
+					return;
+				}
 				const remote = this.remoteNote(file.path);
 				if (!remote || !this.connectedToInternet || this.completingPendingSync || this.pendingSync) return;
 				const applied = await this.notes.download(file, this.settings.accessToken, remote, !!forced);
@@ -964,7 +976,7 @@ export default class driveSyncPlugin extends Plugin {
 		if (this.haltAllOperations) {
 			return;
 		}
-		const note = this.notes.next();
+		const note = this.notes.next(this.settings.filesList, file => !this.isInBlacklist(file));
 		if (note && !this.pendingSync && this.settings.vaultInit && !this.alreadyRefreshing) {
 			try {
 				await this.sendNote(note);
@@ -1651,11 +1663,10 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on("create", async (e) => {
-				if (!this.app.workspace.layoutReady) {
-					// Workspace is still loading, do nothing
-					return;
-				}
-				if (ignoreFiles.includes(e.path)) {
+				if (!this.app.workspace.layoutReady || ignoreFiles.includes(e.path) ||
+					this.downloadingNewPaths.has(e.path)) return;
+				if (e instanceof TFile && e.extension === "md") {
+					if (!this.settings || !this.isInBlacklist(e)) this.notes.created(e);
 					return;
 				}
 				if (this.isInBlacklist(e)) {
@@ -1727,6 +1738,7 @@ export default class driveSyncPlugin extends Plugin {
 				// if (this.isInBlacklist(e)) {
 				// 	return;
 				// }
+				if (e instanceof TFile && e.extension === "md") this.notes.forget(e.path);
 				if (this.completingPendingSync) {
 					await this.writeToVerboseLogFile(
 						"LOG: not deleting as pending sync is ongoing"

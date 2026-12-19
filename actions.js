@@ -43,6 +43,47 @@ const listDriveFiles = async (accessToken, query, fileFields, orderBy) => {
 	} while (true);
 };
 
+const findNotesByPath = (accessToken, folder, path) => {
+	const escapeQuery = value => value.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
+	return listDriveFiles(accessToken,
+		"trashed = false and '" + escapeQuery(folder) + "' in parents and name = '" + escapeQuery(path) + "'",
+		"id,name,modifiedTime");
+};
+
+const reserveNoteId = async (accessToken) => {
+	const { json } = await requestUrl({
+		url: "https://www.googleapis.com/drive/v3/files/generateIds?count=1&space=drive",
+		headers: { Authorization: `Bearer ${accessToken}` },
+	});
+	if (typeof json?.ids?.[0] !== "string") throw Error("Drive did not reserve an ID");
+	return json.ids[0];
+};
+
+const createNote = async (accessToken, folder, path, id, text) => {
+	let boundary = "obsidian-" + id;
+	while (text.includes(boundary)) boundary += "-";
+	const body = [
+		"--" + boundary,
+		"Content-Type: application/json; charset=UTF-8",
+		"",
+		JSON.stringify({ id, name: path, parents: [folder], mimeType: "text/markdown" }),
+		"--" + boundary,
+		"Content-Type: text/markdown; charset=UTF-8",
+		"",
+		text,
+		"--" + boundary + "--",
+		"",
+	].join("\r\n");
+	return requestUrl({
+		url: "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id%2Cname%2CmodifiedTime",
+		method: "POST",
+		contentType: "multipart/related; boundary=" + boundary,
+		headers: { Authorization: `Bearer ${accessToken}` },
+		body: new TextEncoder().encode(body).buffer,
+		throw: false,
+	});
+};
+
 const getVaultId = async (accessToken, vault, root = null) => {
 	const folders = await getFoldersList(accessToken, root);
 	return folders.find(folder => folder.name === vault)?.id ?? "NOT FOUND";
@@ -228,7 +269,7 @@ const getFileInfo = async (accessToken, id) => {
 	try {
 		const response = await requestUrl({
 			url:
-				`https://www.googleapis.com/drive/v3/files/${id}?fields=modifiedTime%2Cname%2Cid%2CmimeType`
+				`https://www.googleapis.com/drive/v3/files/${id}?fields=modifiedTime%2Cname%2Cid%2CmimeType%2Ctrashed%2Cparents`
 			,
 			method: "GET",
 			headers: {
@@ -244,6 +285,9 @@ const getFileInfo = async (accessToken, id) => {
 };
 
 export {
+	findNotesByPath,
+	reserveNoteId,
+	createNote,
 	getVaultId,
 	getFilesList,
 	getFoldersList,
