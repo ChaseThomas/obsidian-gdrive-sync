@@ -1,3 +1,4 @@
+import { NoteSync } from "./notes";
 import {
 	App,
 	Modal,
@@ -209,6 +210,25 @@ export default class driveSyncPlugin extends Plugin {
 	adapter: FileSystemAdapter;
 	attachmentTrackingInitializationComplete: boolean = false;
 	layoutReady: boolean = false;
+	notes: NoteSync;
+
+	private remoteNote(path: string) {
+		return this.settings?.filesList.find(file => file.name === path);
+	}
+
+	private async sendNote(file: TFile, manual = false) {
+		const remote = this.remoteNote(file.path);
+		const confirmed = await this.notes.upload(file, this.settings.accessToken,
+			this.settings.vaultId, remote, manual);
+		if (!confirmed) return;
+		const current = this.remoteNote(confirmed.name);
+		if (current) Object.assign(current, confirmed);
+		else this.settings.filesList.push(confirmed);
+		if (!this.cloudFiles.includes(confirmed.name)) this.cloudFiles.push(confirmed.name);
+		await this.saveSettings();
+		if (manual) new Notice("Uploaded!");
+		return confirmed.id;
+	}
 
 	completeAllPendingSyncs = async () => {
 		if (!this.app.workspace.layoutReady) {
@@ -250,6 +270,13 @@ export default class driveSyncPlugin extends Plugin {
 				? JSON.parse(await this.app.vault.read(pendingSyncFile))
 				: { pendingSyncItems: [], finalNamesForFileID: new Map() };
 
+		// Import edits saved by earlier versions before any asynchronous Drive request.
+		for (const item of pendingSyncItems) {
+			const path = finalNamesForFileID[item.fileID!];
+			if (path?.endsWith(".md") && (item.action === "MODIFY" || item.action === "UPLOAD")) {
+				this.notes.changed(path, this.remoteNote(path));
+			}
+		}
 		this.pendingSyncItems = [...pendingSyncItems];
 		this.finalNamesForFileID = objectToMap(finalNamesForFileID);
 
@@ -280,6 +307,15 @@ export default class driveSyncPlugin extends Plugin {
 						lastCloudUpdateTime = new Date(file.modifiedTime!);
 					}
 				});
+				const pendingPath = finalNamesForFileIDMap.get(item.fileID!);
+				const queuedNote = pendingPath?.endsWith(".md") &&
+					(item.action === "MODIFY" || item.action === "UPLOAD");
+				// Markdown edits now live in the persistent per-note queue.
+				if (queuedNote) {
+					this.pendingSyncItems.shift();
+					await this.writeToPendingSyncFile();
+					continue;
+				}
 				switch (item.action) {
 					case "DELETE":
 						if (lastCloudUpdateTime < pendingSyncTime) {
@@ -320,7 +356,6 @@ export default class driveSyncPlugin extends Plugin {
 								finalNamesForFileIDMap.get(item.fileID!)!
 							);
 							if (file instanceof TFile) {
-								await this.updateLastSyncMetaTag(file);
 								var buffer = await this.app.vault.readBinary(
 									file
 								);
@@ -374,7 +409,7 @@ export default class driveSyncPlugin extends Plugin {
 			await this.writeToErrorLogFile(err);
 		}
 		if (pendingSyncItems.length) {
-			new Notice("Sync complete!");
+			new Notice("Offline queue processed. Pending note edits will sync separately.");
 			this.finalNamesForFileID.clear();
 			await this.writeToPendingSyncFile();
 			await this.writeToVerboseLogFile(
@@ -630,7 +665,8 @@ export default class driveSyncPlugin extends Plugin {
 						}
 					}
 					var content = await this.app.vault.read(file);
-					if (driveDataPattern.test(content)) {
+					if (driveDataPattern.test(content) && !this.notes.protectedPath(file.path) &&
+						this.app.workspace.getActiveFile() !== file) {
 						this.app.vault.trash(file, false);
 					}
 				}
@@ -749,7 +785,7 @@ export default class driveSyncPlugin extends Plugin {
 				}
 				this.attachmentTrackingInitializationComplete = true;
 			}
-			this.getLatestContent(this.app.workspace.getActiveFile()!);
+			await this.getLatestContent(this.app.workspace.getActiveFile()!);
 			this.alreadyRefreshing = false;
 			//console.log("refreshing filelist...");
 		} catch (err) {
@@ -760,75 +796,13 @@ export default class driveSyncPlugin extends Plugin {
 		}
 		await this.writeToVerboseLogFile("LOG: Exited refreshAll");
 	};
-	uploadNewNotesFile = async (newFile: TFile) => {
-		if (this.haltAllOperations) {
-			return;
-		}
-		if (this.isInBlacklist(newFile)) {
-			new Notice(
-				"File in blacklist. It will be uploaded but not be synced/tracked automatically by the plugin."
-			);
-		}
+	uploadNewNotesFile = async (file: TFile) => {
+		if (this.haltAllOperations || !this.connectedToInternet || file.extension !== "md") return;
 		try {
-			await this.writeToVerboseLogFile(
-				"LOG: Entering uploadNewNotesFile"
-			);
-			if (!this.connectedToInternet) {
-				console.log("ERROR: Connectivity lost, not uploading...");
-				return;
-			}
-			if (
-				newFile.extension != "md" ||
-				newFile.path == this.currentlyUploading
-			)
-				return; // skip binary files or the file which is already being uploaded
-			this.writingFile = true;
-			this.currentlyUploading = newFile.path;
-
-			new Notice("Uploading new file to Google Drive!");
-
-			var content = await this.app.vault.read(newFile);
-
-			var metaExists = metaPattern.test(content);
-			var driveDataExists = driveDataPattern.test(content);
-			if (!metaExists) {
-				await this.app.vault.modify(
-					newFile,
-					`---\nlastSync: ${new Date().toString()}\n---\n` + content
-				);
-			} else if (!driveDataExists) {
-				await this.app.vault.modify(
-					newFile,
-					content.replace(
-						/^---\n/g,
-						`---\nlastSync: ${new Date().toString()}\n`
-					)
-				);
-			}
-
-			var buffer: any = await this.app.vault.readBinary(newFile);
-			var id = await uploadFile(
-				this.settings.accessToken,
-				newFile.path,
-				buffer,
-				this.settings.vaultId
-			);
-
-			this.writingFile = false;
-			this.cloudFiles.push(newFile.path);
-			await this.refreshFilesListInDriveAndStoreInSettings();
-			this.currentlyUploading = null;
-
-			new Notice("Uploaded!");
-			await this.writeToVerboseLogFile("LOG: Exited uploadNewNotesFile");
-			return id;
+			return await this.sendNote(file);
 		} catch (err) {
 			await this.notifyError();
-			await this.checkForConnectivity();
 			await this.writeToErrorLogFile(err);
-			this.writingFile = false;
-			this.currentlyUploading = null;
-			await this.writeToVerboseLogFile("LOG: Exited uploadNewNotesFile");
 		}
 	};
 
@@ -842,6 +816,13 @@ export default class driveSyncPlugin extends Plugin {
 		}
 		try {
 			if (this.haltAllOperations) {
+				return;
+			}
+			if (file?.extension === "md") {
+				const remote = this.remoteNote(file.path);
+				if (!remote || !this.connectedToInternet || this.completingPendingSync || this.pendingSync) return;
+				const applied = await this.notes.download(file, this.settings.accessToken, remote, !!forced);
+				if (forced) new Notice(applied ? "Download complete" : "Download paused to protect local edits");
 				return;
 			}
 			await this.writeToVerboseLogFile("LOG: Entering getLatestContent");
@@ -948,7 +929,7 @@ export default class driveSyncPlugin extends Plugin {
 				id = f.id;
 			}
 		});
-		if (file.extension == "md") await this.updateLastSyncMetaTag(file);
+
 		var buffer = await this.app.vault.readBinary(file);
 		await modifyFile(this.settings.accessToken, id, buffer);
 		await this.refreshFilesListInDriveAndStoreInSettings();
@@ -976,6 +957,15 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		if (this.haltAllOperations) {
 			return;
+		}
+		const note = this.notes.next();
+		if (note && !this.pendingSync && this.settings.vaultInit && !this.alreadyRefreshing) {
+			try {
+				await this.sendNote(note);
+			} catch (err) {
+				new Notice("Upload failed. Local edits retained for retry.");
+				await this.writeToErrorLogFile(err);
+			}
 		}
 		if (this.syncQueue.length && !this.isUploadingCurrentFile) {
 			this.emptySyncQueue();
@@ -1036,49 +1026,6 @@ export default class driveSyncPlugin extends Plugin {
 			await this.writeToErrorLogFile(err);
 		}
 		await this.writeToVerboseLogFile("LOG: Exited uploadNewAttachment");
-	};
-
-	updateLastSyncMetaTag = async (e: TFile) => {
-		await this.writeToVerboseLogFile("LOG: Entering updateLastSyncMetaTag");
-		var content = await this.app.vault.read(e);
-
-		var metaExists = metaPattern.test(content);
-		var driveDataExists = driveDataPattern.test(content);
-		
-		const lastEditor = this.app.workspace.activeEditor;
-
-		if (metaExists) {
-			if (driveDataExists) {
-				await this.app.vault.modify(
-					e,
-					content.replace(
-						driveDataPattern,
-						`\nlastSync: ${new Date().toString()}\n`
-					)
-				);
-			} else {
-				await this.app.vault.modify(
-					e,
-					content.replace(
-						/^---\n/g,
-						`---\nlastSync: ${new Date().toString()}\n`
-					)
-				);
-			}
-		} else {
-			await this.app.vault.modify(
-				e,
-				`---\nlastSync: ${new Date().toString()}\n---\n` + content
-			);
-		}
-		if (
-			this.settings.forceFocus &&
-			lastEditor &&
-			!lastEditor.editor?.hasFocus()
-		) {
-			lastEditor?.editor?.focus();
-		}
-		await this.writeToVerboseLogFile("LOG: Exited updateLastSyncMetaTag");
 	};
 
 	writeToPendingSyncFile = async () => {
@@ -1502,9 +1449,17 @@ export default class driveSyncPlugin extends Plugin {
 	};
 
 	async onload() {
+		this.notes = new NoteSync(this.app);
+		this.registerEvent(this.app.workspace.on("editor-change", (editor, info) => {
+			const file = info.file;
+			if (!file || file.extension !== "md" || ignoreFiles.includes(file.path)) return;
+			if (this.settings && this.isInBlacklist(file)) return;
+			this.notes.editorChanged(file, editor.getValue(), this.remoteNote(file.path));
+		}));
 		this.app.workspace.onLayoutReady(this.initFunction);
 		this.registerEvent(
 			this.app.vault.on("rename", async (newFile, oldpath) => {
+				this.notes.rename(oldpath, newFile.path);
 				if (ignoreFiles.includes(newFile.path)) {
 					return;
 				}
@@ -1846,6 +1801,11 @@ export default class driveSyncPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on("modify", async (e) => {
+				if (e instanceof TFile && e.extension === "md") {
+					if (ignoreFiles.includes(e.path) || (this.settings && this.isInBlacklist(e))) return;
+					await this.notes.saved(e, this.remoteNote(e.path));
+					return;
+				}
 				if (ignoreFiles.includes(e.path)) {
 					return;
 				}
@@ -2030,6 +1990,15 @@ export default class driveSyncPlugin extends Plugin {
 					return;
 				}
 				var file = this.app.workspace.getActiveFile()!;
+				if (file?.extension === "md" && this.remoteNote(file.path)) {
+					try {
+						await this.sendNote(file, true);
+					} catch (err) {
+						new Notice("Upload failed. Local edits retained for retry.");
+						await this.writeToErrorLogFile(err);
+					}
+					return;
+				}
 				if (!this.cloudFiles.includes(file?.path!)) {
 					new ConfirmUpload(this.app, async () => {
 						// Called when the user clicks the icon.
@@ -2090,7 +2059,7 @@ export default class driveSyncPlugin extends Plugin {
 				// Called when the user clicks the icon.
 				new Notice("Downloading current file!");
 				await this.getLatestContent(ufile, "forced");
-				new Notice("Sync complete :)");
+				if (ufile.extension !== "md") new Notice("Sync complete :)");
 			}
 		);
 
@@ -2107,6 +2076,15 @@ export default class driveSyncPlugin extends Plugin {
 					return;
 				}
 				var file = this.app.workspace.getActiveFile()!;
+				if (file?.extension === "md" && this.remoteNote(file.path)) {
+					try {
+						await this.sendNote(file, true);
+					} catch (err) {
+						new Notice("Upload failed. Local edits retained for retry.");
+						await this.writeToErrorLogFile(err);
+					}
+					return;
+				}
 				if (!this.cloudFiles.includes(file?.path!)) {
 					new ConfirmUpload(this.app, async () => {
 						// Called when the user clicks the icon.
@@ -2168,7 +2146,7 @@ export default class driveSyncPlugin extends Plugin {
 				// Called when the user clicks the icon.
 				new Notice("Downloading current file!");
 				await this.getLatestContent(ufile, "forced");
-				new Notice("Sync complete :)");
+				if (ufile.extension !== "md") new Notice("Sync complete :)");
 			},
 		});
 		this.addCommand({

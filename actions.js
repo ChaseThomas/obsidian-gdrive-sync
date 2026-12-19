@@ -27,6 +27,7 @@ const getVaultId = async (accessToken, vault, root = null) => {
 	}
 };
 
+/** @param {string | null} [parentId] */
 const uploadFile = async (
 	accessToken,
 	fileName,
@@ -70,10 +71,11 @@ const uploadFile = async (
 	}
 };
 
+/** @param {ArrayBuffer | null} [buffer] */
 const modifyFile = async (accessToken, fileId, buffer) => {
 	try {
 		var res = await requestUrl({
-			url: `https://www.googleapis.com/upload/drive/v3/files/${fileId}`,
+			url: `https://www.googleapis.com/upload/drive/v3/files/${fileId}?fields=id%2CmodifiedTime`,
 			method: "PATCH",
 			headers: {
 				Authorization: `Bearer ${accessToken}`,
@@ -81,7 +83,7 @@ const modifyFile = async (accessToken, fileId, buffer) => {
 			},
 			contentType: "application/json",
 			body: buffer,
-		}).catch((e) => console.log(e));
+		});
 		return res;
 	} catch (err) {
 		console.log(err);
