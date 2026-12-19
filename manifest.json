@@ -1,7 +1,7 @@
 {
 	"id": "obsidian-gdrive-sync",
 	"name": "Google Drive Sync",
-	"version": "0.9.9-beta-21.reconnect.5",
+	"version": "0.9.9-beta-21.reconnect.6",
 	"minAppVersion": "1.7.2",
 	"description": "Sync vault files to Google Drive",
 	"author": "stravo1",

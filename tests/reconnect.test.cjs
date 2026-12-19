@@ -47,7 +47,7 @@ async function setup(options = {}) {
 	}
 	let now = Date.now();
 	const mock = {
-		Plugin, TFile,
+		Plugin, TFile, requireApiVersion: version => version === "1.7.2",
 		moment(name, format) {
 			const valid = format === "MMMM Do, YYYY" && name === "December 18th, 2026";
 			return { isValid: () => valid, format: () => name };
@@ -96,9 +96,10 @@ async function setup(options = {}) {
 	const workspace = {
 		on, onLayoutReady() {}, layoutReady: true, getLeavesOfType: () => [], getActiveFile: () => file
 	};
-	async function restart() {
+	async function restart(manifest) {
 		const plugin = new context.module.exports.default({ vault, workspace });
 		plugin.settings = { filesList: options.emptyDrive ? [] : [{ ...cloud, name: file.path }], blacklistPaths: [], vaultId: "fake", vaultInit: true };
+		if (manifest) plugin.manifest = manifest;
 		plugin.cloudFiles = [file.path];
 		plugin.connectedToInternet = true;
 		plugin.layoutReady = true;
@@ -107,7 +108,7 @@ async function setup(options = {}) {
 		return plugin;
 	}
 	const fixture = {
-		file, vault, workspace, events, requests, notices, restart, write, remote: { ...cloud, name: file.path },
+		root, file, vault, workspace, events, requests, notices, restart, write, remote: { ...cloud, name: file.path },
 		read: () => read(file), tick: () => { now += 6000; }, plugin: await restart()
 	};
 	return fixture;
@@ -841,4 +842,130 @@ test("manual download distinguishes a blank cloud copy from unsaved local edits"
 	await f.plugin["drive-download-current"]();
 	assert.equal(f.read(), original);
 	assert.ok(f.notices.includes("The Drive copy is blank. Kept the local text."));
+});
+
+async function updateDevice() {
+	const f = await setup();
+	const dir = ".obsidian/plugins/Obsidian GDrive Sync";
+	const folder = path.join(f.root, dir);
+	fs.mkdirSync(folder, { recursive: true });
+	const current = { ...require("../manifest.json"), dir };
+	const nextVersion = "0.9.9-beta-21.reconnect.7";
+	const next = { ...current, version: nextVersion };
+	const manifest = JSON.stringify(current);
+	const main = "// seed build";
+	const settings = '{"vaultId":"personal-vault","refreshToken":"test-only"}\n';
+	const previous = { manifest, main };
+	fs.writeFileSync(path.join(folder, "manifest.json"), manifest);
+	fs.writeFileSync(path.join(folder, "main.js"), main);
+	fs.writeFileSync(path.join(folder, "data.json"), settings);
+	fs.writeFileSync(path.join(folder, "styles.css"), "/* existing CSS */");
+
+	const writes = [];
+	let failWrite;
+	const resolve = relative => path.join(f.root, relative);
+	f.vault.adapter = {
+		exists: async relative => fs.existsSync(resolve(relative)),
+		read: async relative => fs.readFileSync(resolve(relative), "utf8"),
+		write: async (relative, content) => {
+			assert.ok(relative.startsWith(dir + "/"));
+			writes.push(path.basename(relative));
+			if (failWrite?.(path.basename(relative), content)) throw Error("simulated interrupted write");
+			fs.writeFileSync(resolve(relative), content);
+		},
+		async process(relative, transform) {
+			const content = transform(await this.read(relative));
+			await this.write(relative, content);
+			return content;
+		},
+	};
+	const installed = await f.restart(current);
+	const updater = installed.forkUpdater;
+	const payloads = { "manifest.json": JSON.stringify(next), "main.js": "// verified release build" };
+	const repository = "ChaseThomas/obsidian-gdrive-sync";
+	const release = {
+		tag_name: nextVersion, draft: false, prerelease: false,
+		assets: Object.entries(payloads).map(([name, payload]) => ({
+			name, size: Buffer.byteLength(payload), digest: "sha256:" + checksum(payload),
+			browser_download_url: "https://github.com/" + repository + "/releases/download/" + nextVersion + "/" + name,
+		})),
+	};
+	f.onRequest = async request => {
+		if (request.url === "https://api.github.com/repos/" + repository + "/releases/latest") return { json: release };
+		const asset = release.assets.find(asset => asset.browser_download_url === request.url);
+		assert.ok(asset, "only contacts the configured fork");
+		assert.equal(request.headers, undefined, "no vault or Drive credentials are sent");
+		return { arrayBuffer: new TextEncoder().encode(payloads[asset.name]).buffer };
+	};
+	const read = name => fs.readFileSync(path.join(folder, name), "utf8");
+	return { f, folder, current, next, previous, settings, updater, writes, read, release, payloads,
+		fail: callback => { failWrite = callback; } };
+}
+
+test("fork update checks without writing, installs into the existing folder, and can roll back", async () => {
+	const u = await updateDevice();
+	const release = await u.updater.check();
+	assert.deepEqual(u.writes, []);
+	await u.updater.install(release);
+	assert.equal(u.read("main.js"), u.payloads["main.js"]);
+	assert.equal(u.read("manifest.json"), u.payloads["manifest.json"]);
+	assert.equal(u.read("data.json"), u.settings);
+	assert.equal(u.read("styles.css"), "/* existing CSS */");
+	assert.equal(u.f.read(), original);
+	assert.ok(u.writes.every(name => ["main.js", "manifest.json", "fork-update-backup.json"].includes(name)));
+	const restarted = await u.f.restart(u.next);
+	assert.equal(await restarted.forkUpdater.check(), undefined);
+	await restarted.forkUpdater.rollback();
+	assert.equal(u.read("main.js"), u.previous.main);
+	assert.equal(u.read("manifest.json"), u.previous.manifest);
+	assert.equal(u.read("data.json"), u.settings);
+});
+
+for (const kind of ["corrupt asset", "other repository", "wrong manifest", "old release"]) {
+	test("fork updater leaves files untouched for " + kind, async () => {
+		const u = await updateDevice();
+		if (kind === "corrupt asset") u.payloads["main.js"] = "// corrupted release";
+		if (kind === "other repository") u.release.assets[1].browser_download_url = "https://other.example/main.js";
+		if (kind === "wrong manifest") {
+			u.payloads["manifest.json"] = JSON.stringify({ ...u.next, id: "wrong-id" });
+			u.release.assets[0].size = Buffer.byteLength(u.payloads["manifest.json"]);
+			u.release.assets[0].digest = "sha256:" + checksum(u.payloads["manifest.json"]);
+		}
+		if (kind === "old release") u.release.tag_name = "0.9.9-beta-21.reconnect.5";
+		if (kind === "other repository") await assert.rejects(u.updater.check(), /invalid release asset/);
+		else if (kind === "old release") assert.equal(await u.updater.check(), undefined);
+		else {
+			const release = await u.updater.check();
+			await assert.rejects(u.updater.install(release), /verification|manifest/);
+		}
+		assert.deepEqual(u.writes, []);
+		assert.equal(u.read("data.json"), u.settings);
+	});
+}
+
+test("failed manifest write restores both files and preserves the settings", async () => {
+	const u = await updateDevice();
+	u.fail((name, content) => name === "manifest.json" && content === u.payloads["manifest.json"]);
+	const release = await u.updater.check();
+	await assert.rejects(u.updater.install(release), /previous build was restored/);
+	assert.equal(u.read("main.js"), u.previous.main);
+	assert.equal(u.read("manifest.json"), u.previous.manifest);
+	assert.equal(u.read("data.json"), u.settings);
+});
+
+test("a restart after an interruption between the two file writes restores the previous build", async () => {
+	const u = await updateDevice();
+	const manifest = u.previous.manifest;
+	fs.writeFileSync(path.join(u.folder, "main.js"), u.payloads["main.js"]);
+	fs.writeFileSync(path.join(u.folder, "fork-update-backup.json"), JSON.stringify({
+		previous: u.previous, pending: true,
+		target: checksum(JSON.stringify({ manifest: u.payloads["manifest.json"], main: u.payloads["main.js"] })),
+	}));
+	const restarted = await u.f.restart(u.current);
+	assert.equal(restarted.notes, undefined, "sync waits for the restored code to be loaded");
+	assert.equal(u.read("main.js"), u.previous.main);
+	assert.equal(u.read("manifest.json"), manifest);
+	assert.equal(u.read("data.json"), u.settings);
+	assert.ok(u.f.notices.some(message => message.includes("previous build was restored")));
+	assert.equal(JSON.parse(u.read("fork-update-backup.json")).pending, false);
 });

@@ -1,3 +1,4 @@
+import { ForkUpdater } from "./updater";
 import { Deletions } from "./deletions";
 import { NoteSync } from "./notes";
 import {
@@ -1447,7 +1448,60 @@ export default class driveSyncPlugin extends Plugin {
 		//console.log(toUpload, toDownload);
 	};
 
+	private forkUpdater?: ForkUpdater;
+
+	async updateFork(button: HTMLButtonElement, rollback = false) {
+		if (!this.forkUpdater) {
+			new Notice("Obsidian could not locate the fork installation.");
+			return;
+		}
+		const updater = this.forkUpdater;
+		const confirm = (label: string, apply: () => Promise<string>) => {
+			const dialog = new Modal(this.app);
+			dialog.contentEl.createEl("p", { text: label });
+			new Setting(dialog.contentEl)
+				.addButton(action => action.setButtonText("Cancel").onClick(() => dialog.close()))
+				.addButton(action => action.setButtonText(rollback ? "Restore build" : "Install update").setCta()
+					.onClick(async () => {
+						dialog.close();
+						try {
+							const version = await apply();
+							new Notice("Build " + version + " is ready. Restart Obsidian to load it.", 10000);
+						} catch (error) {
+							new Notice(error instanceof Error ? error.message : "Could not change the fork build.", 10000);
+						}
+					}));
+			dialog.open();
+		};
+		button.disabled = true;
+		try {
+			if (rollback) {
+				confirm("Restore the previous build saved on this device?", () => updater.rollback());
+			} else {
+				const release = await updater.check();
+				if (release) confirm("Install " + release.version + " from your GitHub fork?", () => updater.install(release));
+				else new Notice("You already have the latest fork release.");
+			}
+		} catch (error) {
+			new Notice(error instanceof Error ? error.message : "Could not check the fork release.", 10000);
+		} finally {
+			button.disabled = false;
+		}
+	}
+
 	async onload() {
+		if (this.manifest?.dir) {
+			try {
+				this.forkUpdater = new ForkUpdater(this.app.vault.adapter, this.manifest, this.app.vault.configDir);
+				if (await this.forkUpdater.recover()) {
+					new Notice("The previous build was restored after an interrupted update. Restart Obsidian to resume sync.", 10000);
+					return;
+				}
+			} catch (error) {
+				new Notice(error instanceof Error ? error.message : "Could not recover the fork update.", 10000);
+				return;
+			}
+		}
 		this.notes = new NoteSync(this.app);
 		this.registerEvent(this.app.workspace.on("editor-change", (editor, info) => {
 			const file = info.file;
@@ -2120,6 +2174,14 @@ class syncSettings extends PluginSettingTab {
 			text: "Google Drive Sync",
 			cls: "main",
 		});
+
+		new Setting(containerEl)
+			.setName("Fork updates")
+			.setDesc("Install a published build from your GitHub fork or restore the previous build saved on this device.")
+			.addButton(button => button.setButtonText("Check for fork updates")
+				.onClick(() => this.plugin.updateFork(button.buttonEl)))
+			.addButton(button => button.setButtonText("Roll back")
+				.onClick(() => this.plugin.updateFork(button.buttonEl, true)));
 
 		const sync = containerEl.createEl("div", {
 			cls: "container-gdrive-plugin",
